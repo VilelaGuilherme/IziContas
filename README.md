@@ -114,7 +114,7 @@ mudar o formato depois.
 1. Suba o projeto para o GitHub (veja abaixo).
 2. No Render: **New > Web Service** e conecte o repositório.
 3. Build Command: `pip install -r requirements.txt`
-4. Start Command: `gunicorn main:app --timeout 120` (o `Procfile` já traz o mesmo comando)
+4. Start Command: `gunicorn main:app` (tempo limite e threads ficam no `gunicorn.conf.py`, lido automaticamente)
 5. Em **Environment**, crie:
    - `GITHUB_REPO` = `seu-usuario/seu-repositorio` (usado pelo card de versionamento)
    - `GEMINI_API_KEY` (opcional: sem ela, cada usuário informa a chave na tela)

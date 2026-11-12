@@ -9,7 +9,14 @@ from google.genai import types
 from pydantic import BaseModel, Field
 
 MAX_RETRIES = 2            # tentativas por modelo
-RETRY_DELAY_SECONDS = 5
+RETRY_DELAY_SECONDS = 3
+
+# Limites de tempo. A extração inteira (todas as tentativas, em todos os modelos)
+# precisa terminar ANTES do timeout do gunicorn; senão o gunicorn mata o processo
+# no meio do pedido, o Render devolve uma página "502" e a tela não recebe a
+# mensagem de erro (era a causa do "Erro na extração." sem explicação).
+TEMPO_TOTAL_SEGUNDOS = int(os.environ.get("GEMINI_TEMPO_TOTAL", "90"))
+TEMPO_POR_CHAMADA_SEGUNDOS = int(os.environ.get("GEMINI_TEMPO_CHAMADA", "60"))
 
 # Se o modelo principal estiver sobrecarregado (503), tenta o próximo da lista.
 MODELO_PRINCIPAL = os.environ.get("GEMINI_MODEL", "gemini-3.8-flash")
@@ -125,6 +132,19 @@ Categorias:
 """
 
 
+def _sobrecarregado(exc: Exception) -> bool:
+    texto = str(exc)
+    return "UNAVAILABLE" in texto or "503" in texto
+
+
+def _estourou_tempo(exc: Exception) -> bool:
+    """Timeout da chamada HTTP (o Gemini não respondeu dentro do limite)."""
+    nome = type(exc).__name__.lower()
+    texto = str(exc).lower()
+    return ("timeout" in nome or "timed out" in texto
+            or "deadline_exceeded" in texto or "504" in texto)
+
+
 class Agent1:
     """Agent responsável por extrair e classificar dados de notas fiscais em PDF."""
 
@@ -151,9 +171,15 @@ class Agent1:
         response = None
         last_exception = None
         modelos = [self.model_name] + [m for m in MODELOS_RESERVA if m != self.model_name]
+        limite = time.monotonic() + TEMPO_TOTAL_SEGUNDOS
+        sem_tempo = False
 
         for modelo in modelos:
             for tentativa in range(1, MAX_RETRIES + 1):
+                restante = limite - time.monotonic()
+                if restante < 5:  # não dá mais tempo de esperar outra resposta
+                    sem_tempo = True
+                    break
                 try:
                     response = self.client.models.generate_content(
                         model=modelo,
@@ -164,14 +190,19 @@ class Agent1:
                         config=types.GenerateContentConfig(
                             response_mime_type="application/json",
                             response_schema=NotaFiscal,  # Gemini gera o JSON já no schema
+                            # limite desta chamada, em milissegundos
+                            http_options=types.HttpOptions(
+                                timeout=int(min(TEMPO_POR_CHAMADA_SEGUNDOS, restante) * 1000)),
                         ),
                     )
                     self.modelo_usado = modelo
                     break
                 except Exception as exc:
                     last_exception = exc
-                    is_overloaded = "UNAVAILABLE" in str(exc) or "503" in str(exc)
-                    if not is_overloaded:
+                    if _estourou_tempo(exc):
+                        print(f"{modelo} não respondeu a tempo. Tentando o próximo modelo...")
+                        break  # repetir no mesmo modelo só gastaria o tempo que resta
+                    if not _sobrecarregado(exc):
                         raise  # erro de chave, cota etc.: trocar de modelo não resolve
                     if tentativa < MAX_RETRIES:
                         print(f"{modelo} sobrecarregado (tentativa {tentativa}/{MAX_RETRIES}). "
@@ -179,13 +210,20 @@ class Agent1:
                         time.sleep(RETRY_DELAY_SECONDS)
                     else:
                         print(f"{modelo} continua sobrecarregado. Tentando o próximo modelo...")
-            if response is not None:
+            if response is not None or sem_tempo:
                 break
 
         if response is None:
+            if last_exception is not None and _estourou_tempo(last_exception) or (
+                    sem_tempo and last_exception is None):
+                raise ValueError(
+                    f"O Gemini demorou mais que o limite de {TEMPO_TOTAL_SEGUNDOS}s para "
+                    f"responder ({', '.join(modelos)}). Tente de novo em alguns instantes."
+                )
             raise ValueError(
                 f"Todos os modelos ({', '.join(modelos)}) estão sobrecarregados no momento. "
-                f"Tente de novo em alguns instantes. Erro original: {last_exception}"
+                f"Tente de novo em alguns instantes. Erro original: "
+                f"{str(last_exception).strip() or type(last_exception).__name__}"
             )
 
         if not response.text:

@@ -466,6 +466,16 @@
     });
 
     // ---------- extração ----------
+    // Quando o servidor não devolve um JSON com o motivo (ex.: página 502 do Render).
+    function erroSemDetalhe(status) {
+        if (status === 502 || status === 503 || status === 504)
+            return "O servidor demorou demais ou reiniciou durante a extração (HTTP " + status +
+                   "). Aguarde um instante e tente de novo; se continuar, veja a aba Logs do Render.";
+        if (status === 401) return "Sessão expirada. Recarregue a página e entre de novo.";
+        if (status === 413) return "Arquivo muito grande (máximo 10 MB).";
+        return "Erro na extração (HTTP " + status + "). Veja a aba Logs do Render para o detalhe.";
+    }
+
     btnExtrair.addEventListener("click", async () => {
         if (!input.files.length) return;
         const formData = new FormData();
@@ -489,7 +499,7 @@
             });
             const data = await resp.json().catch(() => null);
             if (!resp.ok || !data) {
-                setStatus((data && data.erro) || "Erro na extração.", true);
+                setStatus((data && data.erro) || erroSemDetalhe(resp.status), true);
                 return;
             }
             dadosAtuais = data;

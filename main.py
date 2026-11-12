@@ -10,6 +10,7 @@ import uuid
 from flask import Flask, render_template, request, jsonify
 
 from pydantic import ValidationError
+from werkzeug.exceptions import HTTPException
 
 from agents.agent1 import Agent1
 from agents.agent1.consulta_dados import analisar_nota
@@ -135,6 +136,33 @@ def arquivo_grande(_):
     return jsonify({"erro": "Arquivo muito grande (máximo 10 MB)."}), 413
 
 
+def _quer_json() -> bool:
+    """Pedidos feitos pela tela via fetch (POST e /api) esperam JSON, não página HTML."""
+    return (request.method != "GET" or request.path.startswith("/api")
+            or request.path == "/versao")
+
+
+@app.errorhandler(Exception)
+def erro_inesperado(exc):
+    """Qualquer erro vira JSON com a causa, para a tela nunca ficar só com
+    "Erro na extração." sem explicação. O detalhe completo vai para o log."""
+    if isinstance(exc, HTTPException):
+        if not _quer_json():
+            return exc
+        return jsonify({"erro": f"{exc.name} (HTTP {exc.code})."}), exc.code
+    app.logger.exception("Erro inesperado em %s %s", request.method, request.path)
+    if not _quer_json():
+        return "Erro interno do servidor.", 500
+    return jsonify({"erro": "Erro interno do servidor: "
+                            + mascarar(_mensagem(exc))[:300]}), 500
+
+
+def _mensagem(exc) -> str:
+    """Texto do erro; algumas exceções (ex.: timeout de rede) vêm com texto vazio."""
+    texto = str(exc).strip()
+    return f"{type(exc).__name__}: {texto}" if texto else type(exc).__name__
+
+
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -211,8 +239,10 @@ def extrair():
     try:
         dados = Agent1(api_key=chave).extrair_dados(file_path)
     except Exception as exc:
-        # a chave nunca deve aparecer na resposta
-        return jsonify({"erro": str(exc).replace(chave, "***")}), 500
+        # o motivo completo fica no log do Render (aba Logs); a chave nunca aparece
+        mensagem = (str(exc).strip() or _mensagem(exc)).replace(chave, "***")
+        app.logger.error("Falha na extração: %s", _mensagem(exc).replace(chave, "***"))
+        return jsonify({"erro": mensagem}), 500
     finally:
         if os.path.exists(file_path):
             os.remove(file_path)

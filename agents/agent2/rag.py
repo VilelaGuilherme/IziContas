@@ -44,9 +44,13 @@ TOP_K = int(os.environ.get("RAG_TOP_K", "8"))  # quantos registros vão para o L
 MODELO_EMBEDDING = os.environ.get("GEMINI_EMBED_MODEL", "gemini-embedding-001")
 MODELOS_EMBEDDING_RESERVA = ["gemini-embedding-2"]
 DIMENSAO_EMBEDDING = 768      # vetor menor = menos espaço no banco, quase sem perda
-LOTE_EMBEDDING = 100          # textos por chamada de embedding
+# O plano gratuito do Gemini conta CADA TEXTO como uma requisição (limite de ~100 por
+# minuto). Por isso os registros são convertidos em lotes menores, cada lote é salvo no
+# banco assim que fica pronto e, se o limite do minuto estourar, o sistema espera e continua.
+LOTE_EMBEDDING = int(os.environ.get("RAG_LOTE_EMBEDDING", "80"))
+ESPERA_LIMITE_SEGUNDOS = 62   # o limite é "por minuto": esperar 1 minuto libera a cota
 
-TEMPO_TOTAL_SEGUNDOS = int(os.environ.get("RAG_TEMPO_TOTAL", "100"))
+TEMPO_TOTAL_SEGUNDOS = int(os.environ.get("RAG_TEMPO_TOTAL", "150"))  # gunicorn corta em 180
 TEMPO_POR_CHAMADA_SEGUNDOS = 60
 
 # Palavras que não ajudam a achar registro (ficam fora da busca simples)
@@ -141,6 +145,28 @@ def cosseno(a, b) -> float:
     return dot / (na * nb) if na and nb else 0.0
 
 
+class LimiteGemini(ValueError):
+    """Cota da chave do Gemini estourada (erro 429 RESOURCE_EXHAUSTED)."""
+
+
+def _cota_excedida(exc) -> bool:
+    texto = str(exc)
+    return "RESOURCE_EXHAUSTED" in texto or "429" in texto
+
+
+def _cota_por_minuto(exc) -> bool:
+    texto = str(exc).lower()
+    return "per minute" in texto or "perminute" in texto
+
+
+def _mensagem_cota(exc) -> str:
+    if _cota_por_minuto(exc):
+        return ("Limite por minuto do plano gratuito do Gemini atingido. "
+                "Aguarde 1 minuto e pergunte de novo.")
+    return ("A cota diária desta chave do Gemini acabou (plano gratuito). Use outra chave "
+            "ou tente de novo amanhã. Detalhe: " + str(exc).strip()[:200])
+
+
 class _Prazo:
     """Controla o tempo total da consulta (precisa acabar antes do timeout do gunicorn)."""
 
@@ -172,24 +198,36 @@ class Agent2:
     # ------------------------------------------------ chamadas com reserva
     def _com_reserva(self, modelos, chamada, prazo):
         """Executa chamada(modelo, timeout_ms) tentando o próximo modelo se o atual
-        estiver sobrecarregado (503), sem resposta, ou não existir para a chave."""
+        estiver sobrecarregado (503), sem resposta, ou não existir para a chave.
+        Se estourar o limite POR MINUTO (429), espera 1 minuto e tenta de novo (uma vez)."""
         ultimo = None
         for modelo in modelos:
-            for tentativa in range(2):
+            tentativas, esperou = 0, False
+            while True:
+                tentativas += 1
                 try:
                     return modelo, chamada(modelo, prazo.timeout_ms())
                 except Exception as exc:
                     ultimo = exc
                     texto = str(exc)
+                    if _cota_excedida(exc):
+                        if (_cota_por_minuto(exc) and not esperou
+                                and prazo.restante() > ESPERA_LIMITE_SEGUNDOS + 20):
+                            esperou = True
+                            print(f"{modelo}: limite por minuto atingido; "
+                                  f"aguardando {ESPERA_LIMITE_SEGUNDOS}s...")
+                            time.sleep(ESPERA_LIMITE_SEGUNDOS)
+                            continue
+                        raise LimiteGemini(_mensagem_cota(exc)) from exc
                     nao_existe = "NOT_FOUND" in texto or "404" in texto
                     if nao_existe or _estourou_tempo(exc):
                         break                     # vai para o próximo modelo
                     if not _sobrecarregado(exc):
-                        raise                     # chave inválida, cota etc.
-                    if tentativa == 0 and prazo.restante() > 15:
+                        raise                     # chave inválida etc.
+                    if tentativas < 2 and prazo.restante() > 15:
                         time.sleep(2)
-                    else:
-                        break
+                        continue
+                    break
         raise ValueError(
             f"Os modelos ({', '.join(modelos)}) não responderam agora. Tente de novo em "
             f"instantes. Erro original: {str(ultimo).strip() or type(ultimo).__name__}")
@@ -202,7 +240,7 @@ class Agent2:
 
         def chamada(modelo, timeout_ms):
             vetores = []
-            for i in range(0, len(textos), LOTE_EMBEDDING):
+            for i in range(0, len(textos), LOTE_EMBEDDING):   # normalmente 1 lote só
                 lote = textos[i:i + LOTE_EMBEDDING]
                 if modelo == "gemini-embedding-001":
                     config = types.EmbedContentConfig(
@@ -238,37 +276,49 @@ class Agent2:
             else:
                 faltando.append(d)
 
-        novos = 0
         if not faltando:
             # tudo veio do banco: a pergunta precisa usar o MESMO modelo dos vetores
             self.modelo_embedding_usado = modelo
-        else:
-            calculados = self._embed([d["texto_indice"] for d in faltando],
-                                     "RETRIEVAL_DOCUMENT", prazo)
-            if self.modelo_embedding_usado != modelo and len(faltando) < len(documentos):
-                # caiu no modelo reserva: os vetores guardados são de outro modelo e não
-                # podem ser comparados com estes. Refaz todos com o modelo reserva.
-                faltando, vetores = documentos, {}
-                calculados = self._embed([d["texto_indice"] for d in faltando],
+            return vetores, 0
+
+        total, ja_prontos, novos = len(documentos), len(vetores), 0
+        for i in range(0, len(faltando), LOTE_EMBEDDING):
+            lote = faltando[i:i + LOTE_EMBEDDING]
+            try:
+                calculados = self._embed([d["texto_indice"] for d in lote],
                                          "RETRIEVAL_DOCUMENT", prazo)
-            novos = len(calculados)
-            # só guarda se veio do modelo padrão (vetores de modelos diferentes não se misturam)
-            guardar = self.modelo_embedding_usado == modelo
-            for d, vetor in zip(faltando, calculados):
+            except LimiteGemini as exc:
+                feitos = ja_prontos + novos
+                if feitos and _cota_por_minuto(exc.__cause__ or exc):
+                    raise LimiteGemini(
+                        f"Limite por minuto do plano gratuito do Gemini atingido enquanto o "
+                        f"banco era indexado: {feitos} de {total} registros já foram convertidos "
+                        f"e salvos. Aguarde 1 minuto e pergunte de novo; a indexação continua "
+                        f"de onde parou.") from exc
+                raise
+
+            if self.modelo_embedding_usado != modelo:
+                # caiu no modelo reserva: vetores de modelos diferentes não se comparam.
+                # Refaz tudo com o modelo reserva, sem guardar (só nesta pergunta).
+                textos = [d["texto_indice"] for d in documentos]
+                todos = self._embed(textos, "RETRIEVAL_DOCUMENT", prazo)
+                return {d["chave"]: v for d, v in zip(documentos, todos)}, len(todos)
+
+            for d, vetor in zip(lote, calculados):
                 vetores[d["chave"]] = vetor
-                if not guardar:
-                    continue
                 r = guardados.get(d["chave"])
                 if r:
                     r.hash_texto, r.vetor = d["hash"], json.dumps(vetor)
                 else:
                     db.add(RagEmbedding(chave=d["chave"], modelo=modelo,
                                         hash_texto=d["hash"], vetor=json.dumps(vetor)))
-            if guardar:
-                try:
-                    db.commit()
-                except IntegrityError:   # outro pedido gravou o mesmo registro ao mesmo tempo
-                    db.rollback()
+            try:
+                db.commit()               # salva este lote: um erro depois não perde o feito
+            except IntegrityError:        # outro pedido gravou o mesmo registro ao mesmo tempo
+                db.rollback()
+                guardados = {r.chave: r for r in db.scalars(
+                    select(RagEmbedding).where(RagEmbedding.modelo == modelo))}
+            novos += len(calculados)
         return vetores, novos
 
     def busca_semantica(self, db, pergunta, documentos, k=TOP_K, prazo=None):

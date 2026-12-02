@@ -185,3 +185,44 @@ Regras de negócio implementadas:
 4. Faça o deploy. As tabelas são criadas no primeiro acesso.
 
 Rodando no computador: `pip install -r requirements.txt` e `python main.py`.
+
+## Consulta com RAG (3ª etapa)
+
+Tela **Consulta IA (RAG)** (menu no topo, rota `/consulta`): o usuário digita uma pergunta
+sobre o banco e recebe uma resposta elaborada pelo Gemini. Há dois tipos de busca e a opção
+**Comparar os dois**, que mostra as respostas lado a lado (bom para o print da entrega).
+
+Código em `agents/agent2/`:
+- `base_conhecimento.py`: lê o banco e transforma cada conta a pagar, fornecedor, faturado e
+  classificação em um "documento" de texto. Também monta um **RESUMO GERAL** com totais
+  (por despesa, por fornecedor, por mês, parcelas vencidas e a vencer) calculados pelo código,
+  para o LLM não errar soma.
+- `rag.py` (`Agent2`):
+  1. **Recuperação**
+     - **RAG Simples**: busca por palavras-chave. Tira acentos e palavras vazias, casa
+       singular/plural e dá mais peso a termos raros (TF-IDF). CNPJ/CPF podem ser digitados
+       com ou sem pontuação.
+     - **RAG Embeddings (semântico)**: cada documento vira um vetor (`gemini-embedding-001`,
+       768 dimensões) e a pergunta também; os registros com maior **similaridade do cosseno**
+       são recuperados. Acha "óleo diesel" quando a pergunta fala em "combustível".
+       Os vetores ficam guardados na tabela `rag_embeddings` e só são refeitos quando o
+       registro muda (hash do texto), então as próximas perguntas são rápidas.
+  2. **Aumento**: o prompt leva o resumo geral + os registros recuperados (top 8).
+  3. **Geração**: o Gemini responde em português usando só esse contexto, citando nota,
+     fornecedor e ID do movimento. Se o modelo estiver sobrecarregado, usa o modelo reserva.
+
+A tela mostra a resposta, o modelo usado, o tempo e os **registros recuperados** com a nota
+(relevância na busca simples, similaridade na semântica), ou seja, o contexto enviado ao LLM.
+
+Rota: `POST /api/rag` com `{"pergunta": "...", "modo": "simples" | "semantico"}` e a chave no
+cabeçalho `X-Gemini-Key` (ou `GEMINI_API_KEY` no servidor).
+
+Variáveis opcionais: `GEMINI_EMBED_MODEL` (padrão `gemini-embedding-001`; reserva
+`gemini-embedding-2`), `RAG_TOP_K` (padrão 8), `RAG_TEMPO_TOTAL` (padrão 100 s).
+
+Perguntas boas para testar a diferença entre as buscas:
+- "Quanto foi gasto com manutenção e operação?" (as duas acham)
+- "Quanto gastei com combustível para as máquinas?" (a semântica acha as notas de diesel;
+  a simples depende de a palavra aparecer no registro)
+- "Quais parcelas vencem nos próximos 30 dias?"
+- "Notas do fornecedor de CNPJ 12345678000199"

@@ -16,6 +16,7 @@ from agents.agent1 import Agent1
 from agents.agent1.consulta_dados import analisar_nota
 from agents.agent1.lancamento_dados import RegraDeNegocio, lancar_nota
 from agents.agent1.manipulacao_dados import NotaFiscal
+from agents.agent2 import MODO_SEMANTICO, MODO_SIMPLES, Agent2
 from auth import bp as auth_bp
 from cadastros import bp as cadastros_bp
 from database import get_session, info_banco, mascarar
@@ -217,6 +218,42 @@ def lancar():
         return jsonify({"erro": " ".join(exc.mensagens), "mensagens": exc.mensagens}), 422
     except Exception as exc:
         return _erro_banco(exc)
+
+
+@app.route("/consulta")
+def consulta():
+    """3ª etapa: tela de perguntas sobre o banco (RAG simples e RAG com embeddings)."""
+    return render_template("consulta.html")
+
+
+@app.route("/api/rag", methods=["POST"])
+def rag():
+    """Recebe {pergunta, modo: simples|semantico} e devolve a resposta do LLM
+    junto com os registros do banco que foram usados como contexto."""
+    corpo = request.get_json(silent=True) or {}
+    pergunta = str(corpo.get("pergunta") or "").strip()
+    modo = str(corpo.get("modo") or MODO_SIMPLES).strip().lower()
+    if modo not in (MODO_SIMPLES, MODO_SEMANTICO):
+        return jsonify({"erro": "Modo inválido. Use 'simples' ou 'semantico'."}), 400
+    if len(pergunta) < 3:
+        return jsonify({"erro": "Digite uma pergunta."}), 400
+    if len(pergunta) > 1000:
+        return jsonify({"erro": "Pergunta muito longa (máximo 1000 caracteres)."}), 400
+
+    chave = obter_chave()
+    if not chave:
+        return jsonify({"erro": "Informe a chave da API do Gemini no campo da tela."}), 400
+
+    try:
+        with get_session() as db:
+            resultado = Agent2(api_key=chave).responder(db, pergunta, modo)
+    except Exception as exc:
+        mensagem = (str(exc).strip() or _mensagem(exc)).replace(chave, "***")
+        app.logger.error("Falha na consulta RAG (%s): %s", modo,
+                         mascarar(_mensagem(exc)).replace(chave, "***"))
+        return jsonify({"erro": mascarar(mensagem)[:500]}), 500
+    resultado["banco"] = info_banco()
+    return jsonify(resultado)
 
 
 @app.route("/extrair", methods=["POST"])

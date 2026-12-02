@@ -118,7 +118,7 @@
         .selo { font-weight: 600; }
         .selo.ok { color: #166534; }
         .selo.aviso { color: #b45309; }
-        .nav { display: flex; justify-content: center; gap: 8px; margin-bottom: 20px; }
+        .nav { display: flex; justify-content: center; gap: 8px; margin-bottom: 20px; flex-wrap: wrap; }
         .nav a {
             padding: 8px 18px; border-radius: 999px; text-decoration: none; font-weight: 600;
             font-size: 0.9rem; color: #475569; background: #fff; border: 1px solid #e2e8f0;
@@ -171,6 +171,7 @@
     <nav class="nav">
         <a class="ativo" href="/">Extração de NF</a>
         <a href="/cadastros">Cadastros</a>
+        <a href="/consulta">Consulta IA (RAG)</a>
         <a href="/logout">Sair</a>
     </nav>
     <header>

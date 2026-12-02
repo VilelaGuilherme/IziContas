@@ -128,6 +128,21 @@ class ParcelaContas(Base):
     movimento = relationship("MovimentoContas", back_populates="parcelas")
 
 
+class RagEmbedding(Base):
+    """3ª etapa (RAG com embeddings): vetor de cada registro do banco já convertido
+    pelo modelo de embeddings. Fica guardado para não pagar/esperar a conversão a cada
+    pergunta; o hash do texto indica quando o registro mudou e precisa ser refeito."""
+    __tablename__ = "rag_embeddings"
+    __table_args__ = (UniqueConstraint("chave", "modelo", name="uq_rag_chave_modelo"),)
+
+    id: Mapped[int] = mapped_column(Integer, primary_key=True)
+    chave: Mapped[str] = mapped_column(String(60), nullable=False)    # ex.: movimento:12
+    modelo: Mapped[str] = mapped_column(String(60), nullable=False)   # modelo de embeddings
+    hash_texto: Mapped[str] = mapped_column(String(64), nullable=False)
+    vetor: Mapped[str] = mapped_column(Text, nullable=False)          # lista de floats em JSON
+    criado_em: Mapped[datetime] = mapped_column(DateTime, default=_agora)
+
+
 # ---------------------------------------------------------------- conexão
 def database_url() -> str:
     url = os.environ.get("DATABASE_URL", "").strip()
